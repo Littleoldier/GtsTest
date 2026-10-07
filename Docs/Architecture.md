@@ -18,73 +18,102 @@ GTS 产线控制系统是一个基于 **.NET 8.0 WinForms** 的多设备并行�
 
 ## 2. 分层架构
 
-系统按职责分为 5 层，上层依赖下层，下层不感知上层：
+系统按职责分为 **5 层**，上层依赖下层，下层不感知上层：
 
-### 2.1 UI 层（WinForms）
+```mermaid
+graph TD
+    subgraph UI["UI 层（WinForms）"]
+        F1["Form1 主界面"]
+        OE["OverviewControl 产线总览"]
+        WE["WorkflowExecutionControl 生产执行"]
+        CC["CommunicationControl OPC UA"]
+        MC["MqttControl MQTT"]
+        DT["DebugToolboxForm 调试工具箱"]
+        SC["SystemConfigForm 系统配置中心"]
+    end
 
-- `Form1` 主界面
-- `OverviewControl` 产线监控
-- `WorkflowExecutionControl` 生产执行
-- `CommunicationControl` OPC UA 调试
-- `MqttControl` MQTT 调试
-- `DebugToolboxForm` 调试工具箱（6 个 Tab）
-- `SystemConfigForm` 系统配置中心（6 个 Tab）
-- `LoginForm` / `DeviceConfigForm` / `ModbusConfigForm` 各种对话框
+    subgraph PRESENTER["Presenter 层（MVP）"]
+        GP["GtsPresenter"]
+        MP["MqttPresenter"]
+    end
 
-### 2.2 Presenter 层（MVP）
+    subgraph SERVICE["Service / Model 层"]
+        DM["DeviceManager 多设备调度"]
+        WF["WorkflowEngine 工作流引擎"]
+        SM["DeviceStateMachine 状态机"]
+        GM["GtsModel 运动控制"]
+        PL["PlcManager PLC 驱动"]
+        SR["SerialPortManager 串口驱动"]
+        MES["MesReportService MES 上报"]
+        AM["AlarmManager 报警管理"]
+        AU["AuthenticationService 认证授权"]
+        DA["DatabaseArchiveService 冷热归档"]
+        LG["AppLogger 异步日志"]
+        CB["CyclicMonitorBuffer 黑匣子"]
+    end
 
-- `GtsPresenter` 主界面调度
-- `MqttPresenter` MQTT 调度
+    subgraph DATA["数据层"]
+        EF["EfDataRepository"]
+        DB["GtsDbContext EF Core"]
+        SD["SqlDialect 跨库方言"]
+    end
 
-### 2.3 Service / Model 层
+    subgraph INFRA["基础设施"]
+        GT["gts.dll 固高 SDK"]
+        NM["NModbus"]
+        UAS["OPC UA SDK"]
+        MT["MQTTnet"]
+        S7["S7NetPlus"]
+        HSL["HslCommunication"]
+        SP["System.IO.Ports"]
+    end
 
-**设备与工作流**：
+    F1 --> GP
+    OE --> DM
+    WE --> GP
+    CC --> GP
+    MC --> MP
+    DT --> DM
+    SC --> DM
 
-- `DeviceManager` 多设备并行调度
-- `WorkflowEngine` 工作流执行引擎
-- `DeviceStateMachine` 6 态状态机
+    GP --> DM
+    GP --> AM
+    GP --> AU
+    MP --> MC
 
-**通信服务**：
+    DM --> WF
+    DM --> SM
+    DM --> GM
+    DM --> PL
+    DM --> SR
+    DM --> MES
+    DM --> CB
 
-- `PlcManager` 多 PLC 管理（西门子 S7 + 三菱 MC）
-- `SerialPortManager` 多串口管理
-- `ModbusClient` Modbus 客户端
+    AM --> EF
+    AU --> EF
+    DA --> EF
+    EF --> DB
+    MES --> DB
+    DB --> SD
 
-**业务服务**：
+    GM --> GT
+    PL --> S7
+    PL --> HSL
+    SR --> SP
+    MES --> MT
+    MC --> UAS
+    MC --> MT
 
-- `AlarmManager` 报警管理
-- `MesReportService` MES 上报
-- `MesHealthMonitor` MES 健康监控
-- `DatabaseArchiveService` 冷热数据归档
-- `AuthenticationService` 认证授权
-- `SessionServiceImpl` 会话管理
+    LG -.-> UI
+    LG -.-> PRESENTER
+    LG -.-> SERVICE
+```
 
-**基础设施**：
-
-- `AppLogger` 异步日志（Channel）
-- `CyclicMonitorBuffer` 黑匣子（30000 条环形缓冲）
-
-### 2.4 通信层
-
-- `ModbusClient` Modbus TCP/RTU
-- `OpcUaClient` OPC UA 客户端
-- `MqttService` MQTT 客户端
-- `SiemensS7Client` 西门子 S7 PLC（S7NetPlus）
-- `MitsubishiPlcClient` 三菱 MC PLC（HslCommunication）
-- `SerialPortDriver` 串口驱动（4 种帧格式）
-
-### 2.5 数据层
-
-- `EfDataRepository` EF Core 仓储
-- `GtsDbContext` 数据库上下文
-- `SqlDialect` 跨数据库 SQL 方言（SQLite / SqlServer / MySQL）
-
-### 2.6 依赖注入（v1.1.0 新增）
+### 2.1 依赖注入（v1.1.0 新增）
 
 系统采用 `Microsoft.Extensions.DependencyInjection` 统一装配 30+ 服务：
 
 ```csharp
-// ServiceCollectionExtensions.cs 关键注册
 services.AddSingleton<ILogger, AppLoggerWrapper>();
 services.AddSingleton<IDbConnectionFactory, DbConnectionFactory>();
 services.AddSingleton<IUserRepository, EfDataRepository>();
@@ -130,12 +159,23 @@ services.AddTransient<Form1>();                       // 主窗体
 
 ### 4.1 MVP（Model-View-Presenter）
 
-**执行流程**：
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as "用户"
+    participant View as "Form1（View）"
+    participant Presenter as "GtsPresenter"
+    participant Service as "DeviceManager"
 
-1. 用户点击主界面"启动设备"按钮
-2. View（Form1）触发 `StartSelectedClicked` 事件
-3. Presenter（GtsPresenter）接收事件 → 校验权限 → 调用 `DeviceManager.StartDevice(deviceId)`
-4. Service 返回结果 → Presenter 调用 `View.ShowMessage("启动成功")` 和 `View.UpdateDeviceList()`
+    User->>View: 点击"启动设备"
+    View->>Presenter: StartSelectedClicked 事件
+    Presenter->>Presenter: CheckPermission() 权限校验
+    Presenter->>Service: StartDevice(deviceId)
+    Service-->>Presenter: 返回 true / false
+    Presenter->>View: ShowMessage("启动成功")
+    Presenter->>View: UpdateDeviceList()
+    View-->>User: 界面刷新
+```
 
 **优点**：
 
@@ -147,65 +187,120 @@ services.AddTransient<Form1>();                       // 主窗体
 
 工作流中的每个步骤是一个 `IMotionCommand` 实现：
 
-| 类型 | 名称 | 职责 |
-|------|------|------|
-| 接口 | `IMotionCommand` | 定义 `Execute()` / `Stop()` / 状态属性 / 日志事件 |
-| 抽象基类 | `MotionCommandBase` | 模板方法（`Execute` 骨架 + `ExecuteCore` 抽象） |
-| 具体命令 | `HomeCommand` | 轴回零 |
-| 具体命令 | `MoveAbsCommand` | 绝对定位 |
-| 具体命令 | `DelayCommand` | 延时 |
-| 具体命令 | `WaitIOCommand` | 等待 DI 状态（**支持 IO 强制**） |
-| 具体命令 | `TriggerVisionCommand` | 触发视觉拍照 |
-| 具体命令 | `WriteSignalCommand` | 向其他设备写线圈 |
-| 具体命令 | `WaitSignalCommand` | 等待其他设备线圈 |
-| 组合命令 | `SequenceCommand` | 顺序执行一组命令，任一失败则停止 |
+```mermaid
+classDiagram
+    class IMotionCommand {
+        <<interface>>
+        +string Name
+        +bool IsCompleted
+        +bool IsFaulted
+        +Execute(ct)
+        +Stop()
+    }
+
+    class MotionCommandBase {
+        <<abstract>>
+        #GtsModel _model
+        +Execute(ct)
+        #ExecuteCore(ct)*
+    }
+
+    class HomeCommand
+    class MoveAbsCommand
+    class DelayCommand
+    class WaitIOCommand
+    class TriggerVisionCommand
+    class WriteSignalCommand
+    class WaitSignalCommand
+    class SequenceCommand
+
+    IMotionCommand <|.. MotionCommandBase
+    MotionCommandBase <|-- HomeCommand
+    MotionCommandBase <|-- MoveAbsCommand
+    MotionCommandBase <|-- DelayCommand
+    MotionCommandBase <|-- WaitIOCommand
+    MotionCommandBase <|-- TriggerVisionCommand
+    MotionCommandBase <|-- WriteSignalCommand
+    MotionCommandBase <|-- WaitSignalCommand
+    IMotionCommand <|.. SequenceCommand
+    SequenceCommand o-- IMotionCommand
+```
 
 ### 4.3 工厂模式（Factory Pattern）
 
 `CommandFactory.Create()` 根据 `CommandConfig.Type` 动态创建命令对象：
 
-| Type | 创建的命令 |
-|------|-----------|
-| `"Home"` | `new HomeCommand(...)` |
-| `"MoveAbs"` | `new MoveAbsCommand(...)` |
-| `"Delay"` | `new DelayCommand(...)` |
-| `"WaitIO"` | `new WaitIOCommand(...)` |
-| `"TriggerVision"` | `new TriggerVisionCommand(...)` |
-| `"WriteSignal"` | `new WriteSignalCommand(...)` |
-| `"WaitSignal"` | `new WaitSignalCommand(...)` |
+```mermaid
+graph LR
+    JSON["Workflow JSON"] --> CF["CommandFactory.Create()"]
+    CF -->|"Type=Home"| C1["HomeCommand"]
+    CF -->|"Type=MoveAbs"| C2["MoveAbsCommand"]
+    CF -->|"Type=Delay"| C3["DelayCommand"]
+    CF -->|"Type=WaitIO"| C4["WaitIOCommand"]
+    CF -->|"Type=TriggerVision"| C5["TriggerVisionCommand"]
+    CF -->|"Type=WriteSignal"| C6["WriteSignalCommand"]
+    CF -->|"Type=WaitSignal"| C7["WaitSignalCommand"]
+```
 
 ### 4.4 策略模式（Strategy Pattern）
 
-| 抽象接口 | 实现类 |
-|---------|--------|
-| `ISerialFrameParser` | `FixedLengthParser` / `LengthFieldParser` / `DelimiterParser` |
-| `IPlcClient` | `SiemensS7Client` / `MitsubishiPlcClient` / `SimulatedPlcClient` |
-| `IDataRepository` | `EfDataRepository` / `SqliteRepository` |
-| `IAuditService` | `AuditServiceImpl` + 静态门面 `AuditService` |
-| `IProductionService` | `ProductionServiceImpl` + 静态门面 `ProductionService` |
-| `ISessionService` | `SessionServiceImpl` + 静态门面 `SessionManager` |
+```mermaid
+graph TD
+    IPC["IPlcClient 接口"] --> S7["SiemensS7Client"]
+    IPC --> MC["MitsubishiPlcClient"]
+    IPC --> SIM["SimulatedPlcClient"]
+
+    ISF["ISerialFrameParser 接口"] --> FL["FixedLengthParser"]
+    ISF --> LF["LengthFieldParser"]
+    ISF --> DL["DelimiterParser"]
+
+    IDR["IDataRepository 接口"] --> EF["EfDataRepository"]
+    IDR --> SQ["SqliteRepository"]
+```
 
 ### 4.5 状态机（State Machine）
 
 设备采用 **6 态状态机** 管理，由 `DeviceStateMachine` 严格约束转换：
 
-| 当前状态 | 可转换到 | 触发条件 |
-|----------|----------|----------|
-| **Idle**（空闲） | Running / Disconnected | 启动设备 / Modbus 断开 |
-| **Running**（运行中） | Idle / Paused / Error / EmergencyStop / Disconnected | 停止 / 故障 / 急停 / 断开 |
-| **Paused**（暂停） | Running / Idle / Error / EmergencyStop | 恢复 / 停止 / 故障 |
-| **Error**（故障） | Idle / Paused | 复位 / 重试 |
-| **EmergencyStop**（急停） | Idle / Disconnected | 急停复位 / 断开 |
-| **Disconnected**（断开） | Idle / Error | 重连成功 / 重连失败 |
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Running : 启动设备
+    Idle --> Disconnected : Modbus 断开
+
+    Running --> Idle : 停止
+    Running --> Paused : 故障
+    Running --> Error : 异常
+    Running --> EmergencyStop : 急停
+    Running --> Disconnected : Modbus 断开
+
+    Paused --> Running : 恢复
+    Paused --> Idle : 停止
+    Paused --> Error : 严重故障
+
+    Error --> Idle : 复位
+    Error --> Paused : 重试
+
+    EmergencyStop --> Idle : 急停复位
+    EmergencyStop --> Disconnected : 断开
+
+    Disconnected --> Idle : 重连成功
+    Disconnected --> Error : 重连失败
+```
 
 ### 4.6 归档模式（v1.1.0 新增）
 
-`DatabaseArchiveService` 实现**冷热数据分离**：
-
-- 热数据（主表）：最近 3 个月
-- 冷数据（History 表）：3 个月前
-- 每天凌晨定时扫描迁移
-- 保证主表查询性能始终在毫秒级
+```mermaid
+flowchart LR
+    A["DatabaseArchiveService.Start()"] --> B["每天凌晨 2 点执行"]
+    B --> C["扫描 ProductionRecords"]
+    C --> D{"Timestamp < 3个月前?"}
+    D -->|是| E["INSERT INTO ProductionRecords_History"]
+    D -->|否| F["跳过"]
+    E --> G["DELETE FROM ProductionRecords"]
+    G --> H["记录日志：迁移了 N 条"]
+    F --> H
+```
 
 ## 5. 线程模型
 
@@ -225,14 +320,19 @@ services.AddTransient<Form1>();                       // 主窗体
 
 ## 6. 配置驱动
 
-系统完全由配置文件驱动：
+```mermaid
+graph LR
+    AJ["appsettings.json 数据库+日志"] --> DF["DbContextFactory"]
+    AJ --> LC["LoggingConfig"]
+    MC["mes_config.json MES 配置"] --> MRS["MesReportService"]
+    DJ["devices.json 设备列表"] --> DM["DeviceManager"]
+    WF["Workflows/*.json 工作流"] --> DM
 
-| 配置文件 | 作用 | 热加载 |
-|----------|------|:---:|
-| `appsettings.json` | 数据库 + 日志配置 | ✅ |
-| `mes_config.json` | MES 上报配置（REST/SOAP） | ✅ |
-| `devices.json` | 设备列表 | ✅（含差异报告） |
-| `Workflows/*.json` | 工作流定义 | ✅ |
+    DF -.热加载.-> DF
+    LC -.热加载.-> LC
+    MRS -.热加载.-> MRS
+    DM -.热加载.-> DM
+```
 
 **热加载按钮**（系统工具页）：一键重载所有配置，无需重启程序。
 
@@ -242,38 +342,87 @@ services.AddTransient<Form1>();                       // 主窗体
 
 ### 7.1 工作流执行流程
 
-1. 用户点击"执行工作流"
-2. Presenter 检查权限
-3. 若设备在运行，先停止
-4. 设置工作流（`SetDeviceWorkflow`）
-5. 启动设备（`StartDevice`）
-6. `DeviceManager` 启动 `DeviceLoopAsync`
-7. 循环执行工作流：
-   - 加载命令序列
-   - 逐个 `Execute(ct)`
-   - 全部成功 → 产量 +1 → 触发 MES 上报
-   - 任何失败 → 状态变 `Paused` → 触发报警
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as "用户"
+    participant GP as "GtsPresenter"
+    participant DM as "DeviceManager"
+    participant WF as "WorkflowEngine"
+    participant Cmd as "IMotionCommand"
+    participant MES as "MesReportService"
+
+    User->>GP: 点击"执行工作流"
+    GP->>GP: CheckPermission()
+    GP->>DM: StopDevice（若运行）
+    GP->>DM: SetDeviceWorkflow(name)
+    GP->>DM: StartDevice(deviceId, workflowName)
+    DM->>DM: 启动 DeviceLoopAsync
+
+    loop 每轮工作流
+        DM->>WF: 加载命令序列
+        WF->>Cmd: Execute(ct)
+        Cmd-->>WF: 完成 / 失败
+        alt 全部成功
+            DM->>DM: CurrentCount++
+            DM->>MES: Enqueue(reportData)
+            MES->>MES: 异步队列消费 + 上报
+        else 任何失败
+            DM->>DM: 状态变 Paused
+            DM->>User: 弹出报警
+        end
+    end
+```
 
 ### 7.2 MES 上报流程
 
-1. 工作流完成 → `DeviceManager` 调用 `MesReportService.Enqueue(data)`
-2. 数据进入 `Channel` 队列
-3. `ConsumeLoopAsync` 从队列消费
-4. 调用 `PostToMesAsync`（REST 或 SOAP）
-5. 成功 → 完成
-6. 失败 → 缓存到 `MesPendingRecords` 表，计算下次重试时间
-7. `RetryLoopAsync` 每 30 秒扫描待重传数据
-8. 按失败类型采用不同重传策略
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DM as "DeviceManager"
+    participant Q as "Channel Queue"
+    participant RS as "MesReportService"
+    participant API as "MES Server"
+    participant DB as "MesPendingRecords"
+
+    DM->>Q: Enqueue(data)
+    RS->>Q: ReadAllAsync
+    RS->>API: PostAsync（REST / SOAP）
+
+    alt 上报成功
+        API-->>RS: 200 OK
+    else 上报失败
+        API-->>RS: 超时 / 5xx / 4xx
+        RS->>DB: SavePending(data)
+        RS->>RS: 计算下次重试时间
+    end
+
+    Note over RS,DB: 每 30 秒自动重传
+    RS->>DB: LoadPendingForRetry()
+    RS->>API: 重传
+
+    alt 重传成功
+        RS->>DB: DeletePending
+    end
+```
 
 ### 7.3 归档数据流（v1.1.0 新增）
 
-1. `DatabaseArchiveService.Start()` 启动后台任务
-2. 每天凌晨 2 点执行
-3. 扫描 `ProductionRecords` 表
-4. 找出 `Timestamp < 3个月前` 的数据
-5. `INSERT INTO ProductionRecords_History` 迁移
-6. `DELETE FROM ProductionRecords` 清理
-7. 记录日志：`归档完成，迁移了 N 条历史记录`
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Timer as "定时器"
+    participant DA as "DatabaseArchiveService"
+    participant Main as "ProductionRecords 主表"
+    participant Hist as "ProductionRecords_History"
+
+    Timer->>DA: 每天凌晨 2 点触发
+    DA->>Main: SELECT WHERE Timestamp < 3个月前
+    Main-->>DA: 返回旧数据列表
+    DA->>Hist: INSERT 旧数据
+    DA->>Main: DELETE 旧数据
+    DA->>DA: 记录日志：迁移了 N 条
+```
 
 ## 8. 目录结构对照
 

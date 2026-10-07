@@ -15,30 +15,36 @@
 
 ## 2. 架构总览
 
-系统由 4 个部分构成：
+```mermaid
+graph TB
+    subgraph PROD["产线侧"]
+        DM["DeviceManager 工作流循环"]
+        WF["工作流执行完成"]
+        WF -->|"产量+1"| DM
+    end
 
-**产线侧**：
+    subgraph MSVC["MES 服务侧"]
+        Q["Channel Queue 异步队列"]
+        RS["MesReportService 上报服务"]
+        HM["MesHealthMonitor 健康监控"]
+        DB[("MesPendingRecords SQLite")]
+    end
 
-- `DeviceManager` 工作流循环
-- 工作流执行完成 → 产量 +1 → 调用 `Enqueue`
+    subgraph MSVR["MES 服务端"]
+        REST["REST API"]
+        SOAP["SOAP WebService"]
+    end
 
-**MES 服务侧**：
-
-- `Channel Queue` 异步队列
-- `MesReportService` 上报服务
-- `MesHealthMonitor` 健康监控
-- `MesPendingRecords` SQLite 表（离线缓存）
-
-**MES 服务端**：
-
-- REST API（HTTP POST JSON）
-- SOAP WebService（HTTP POST XML）
-
-**数据流**：
-
-- 工作流 → Enqueue → Channel → MesReportService → MES 服务端
-- 失败 → MesPendingRecords → 定时重传 → MES 服务端
-- MesHealthMonitor 每 10 秒探测 MES 端点，离线时暂停重传
+    DM -->|"Enqueue"| Q
+    Q -->|"ReadAllAsync"| RS
+    RS -->|"Protocol=REST"| REST
+    RS -->|"Protocol=SOAP"| SOAP
+    RS -.失败.-> DB
+    RS -->|"重传"| DB
+    HM -.每10s探测.-> REST
+    HM -.每10s探测.-> SOAP
+    HM -->|"离线/恢复事件"| RS
+```
 
 ## 3. 配置说明
 
@@ -105,19 +111,19 @@
 ```csharp
 public class MesReportData
 {
-    public long Id { get; set; }              // 数据库主键（重传时使用）
-    public string Barcode { get; set; }       // 产品条码
-    public string DeviceId { get; set; }      // 设备 ID
-    public string Station { get; set; }       // 工位名称
-    public string Result { get; set; }        // "OK" / "NG"
-    public double DiameterMm { get; set; }    // 直径（mm）
-    public double X { get; set; }             // X 坐标（mm）
-    public double Y { get; set; }             // Y 坐标（mm）
-    public string? ImagePath { get; set; }    // 图片路径
-    public DateTime Timestamp { get; set; }   // 时间戳
-    public int RetryCount { get; set; }       // 重试次数
-    public string? FailReason { get; set; }   // 失败原因类型
-    public string? NextRetryTime { get; set; } // 下次重试时间
+    public long Id { get; set; }
+    public string Barcode { get; set; }
+    public string DeviceId { get; set; }
+    public string Station { get; set; }
+    public string Result { get; set; }
+    public double DiameterMm { get; set; }
+    public double X { get; set; }
+    public double Y { get; set; }
+    public string? ImagePath { get; set; }
+    public DateTime Timestamp { get; set; }
+    public int RetryCount { get; set; }
+    public string? FailReason { get; set; }
+    public string? NextRetryTime { get; set; }
 }
 ```
 
@@ -128,11 +134,11 @@ public class MesReportData
 ```csharp
 public enum MesFailureType
 {
-    None = 0,              // 成功
-    Timeout = 1,           // 请求超时
-    ConnectionFailed = 2,  // 网络连接失败
-    ServerError = 3,       // 服务端 5xx 错误
-    ClientError = 4,       // 客户端 4xx 错误（不自动重传）
+    None = 0,
+    Timeout = 1,
+    ConnectionFailed = 2,
+    ServerError = 3,
+    ClientError = 4,
     Unknown = 99
 }
 ```
@@ -143,25 +149,38 @@ public enum MesFailureType
 |----------|----------|--------------|--------------|------|
 | **Timeout** | 请求超时 | 5 秒 | 20 | 快速重试 |
 | **ConnectionFailed** | 无法连接 MES | 5 秒 | 20 | 快速重试 |
-| **ServerError** | HTTP 5xx | 30 秒 | 10 | 指数退避（30→60→120→240→300 秒封顶） |
-| **ClientError** | HTTP 4xx | 不重传 | 0 | 需人工介入（配置错误） |
+| **ServerError** | HTTP 5xx | 30 秒 | 10 | 指数退避 |
+| **ClientError** | HTTP 4xx | 不重传 | 0 | 人工介入 |
 
 ### 5.3 重传流程
 
-1. 启动重传循环
-2. 检查 `Enabled` 是否为 true
-3. 检查 MES 是否在线（健康监控状态）
-4. 加载待重传记录（最多 200 条）
-5. 检查待重传数量是否超过阈值
-   - 超过 → 暂停自动重传，等待用户处理
-   - 未超过 → 继续
-6. 逐条处理待重传数据：
-   - 若重试次数超限 → 跳过
-   - 若未到下次重试时间 → 跳过
-   - 否则执行上报
-     - 成功 → 从数据库删除
-     - 失败 → 更新重试次数和下次重试时间
-7. 等待下次循环
+```mermaid
+flowchart TD
+    Start(["启动重传循环"]) --> CheckEnabled{"Enabled?"}
+    CheckEnabled -->|"否"| End(["结束"])
+    CheckEnabled -->|"是"| CheckOnline{"MES 在线?"}
+    CheckOnline -->|"否"| Sleep["等待下次检查"]
+    CheckOnline -->|"是"| LoadDB["加载待重传记录"]
+    LoadDB --> HasData{"有数据?"}
+    HasData -->|"否"| Sleep
+    HasData -->|"是"| CheckThreshold{"积压超过阈值?"}
+    CheckThreshold -->|"是"| Pause["暂停自动重传"]
+    CheckThreshold -->|"否"| ForEach["逐条重传"]
+    ForEach --> CheckRetry{"重试次数超限?"}
+    CheckRetry -->|"是"| Skip["跳过"]
+    CheckRetry -->|"否"| CheckTime{"到下次重试时间?"}
+    CheckTime -->|"否"| Skip
+    CheckTime -->|"是"| DoPost["执行上报"]
+    DoPost --> Result{"成功?"}
+    Result -->|"是"| Delete["删除记录"]
+    Result -->|"否"| Update["更新重试次数"]
+    Delete --> Next["下一条"]
+    Update --> Next
+    Skip --> Next
+    Next --> ForEach
+    ForEach --> Sleep
+    Sleep --> CheckEnabled
+```
 
 ### 5.4 阈值保护
 
@@ -169,7 +188,7 @@ public enum MesFailureType
 
 1. 自动**暂停**自动重传
 2. 记录警告日志
-3. UI 顶部显示"⚠️ MES 待重传: N (已暂停)"（红色）
+3. UI 顶部显示"待重传: N (已暂停)"（红色）
 4. 网络恢复或用户手动触发重传后，自动**解除暂停**
 
 **目的**：防止 MES 长期宕机导致本地数据库无限增长 + 反复重传冲击网络。
@@ -178,14 +197,30 @@ public enum MesFailureType
 
 ### 6.1 工作原理
 
-1. 每 10 秒执行一次健康检查
-2. 向 MES 端点发送 HTTP HEAD 请求
-3. 判定逻辑：
-   - 响应码 < 500 → 判定成功
-   - 响应超时或 5xx → 判定失败
-   - 连续成功 2 次 → 判定"在线"
-   - 连续失败 3 次 → 判定"离线"
-4. 状态变化时触发事件 `HealthChanged`
+```mermaid
+sequenceDiagram
+    autonumber
+    participant HM as "MesHealthMonitor"
+    participant MES as "MES 端点"
+
+    loop 每 10 秒
+        HM->>MES: HTTP HEAD
+        alt 响应 < 500
+            MES-->>HM: 2xx / 4xx
+            HM->>HM: 连续成功 +1
+            alt 连续成功 ≥ 2 次
+                HM->>HM: 判定"在线"
+                HM-->>HM: 触发 HealthChanged(true)
+            end
+        else 响应 5xx 或超时
+            HM->>HM: 连续失败 +1
+            alt 连续失败 ≥ 3 次
+                HM->>HM: 判定"离线"
+                HM-->>HM: 触发 HealthChanged(false)
+            end
+        end
+    end
+```
 
 ### 6.2 关键参数
 
@@ -201,12 +236,12 @@ public enum MesFailureType
 
 - 暂停自动重传
 - 上报直接走"离线缓存"分支，不尝试网络请求
-- UI 显示 🔴 MES 离线
+- UI 显示 MES 离线（红色）
 
 **恢复时**：
 
 - 立即触发一次全量重传（不等 30 秒周期）
-- UI 显示 🟢 MES 在线
+- UI 显示 MES 在线（绿色）
 
 ## 7. 离线缓存
 
@@ -240,7 +275,32 @@ CREATE INDEX idx_mes_retry ON MesPendingRecords(NextRetryTime);
 
 ## 8. SOAP 客户端实现
 
-### 8.1 请求构造
+### 8.1 SOAP 交互流程
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant RS as "MesReportService"
+    participant SB as "SoapEnvelopeBuilder"
+    participant SHC as "SoapHttpClient"
+    participant MES as "SOAP Server"
+
+    RS->>SB: Build(method, params, version)
+    SB-->>RS: SOAP XML 字符串
+    RS->>SHC: InvokeAsync(method, params)
+    SHC->>SHC: 构造 HTTP 请求
+    Note over SHC: Content-Type: text/xml<br/>SOAPAction: xxx
+    SHC->>MES: POST / HTTP/1.1
+    MES-->>SHC: SOAP 响应 XML
+    SHC->>SHC: SoapResponseParser.GetResultValue()
+    alt 响应含 Fault
+        SHC-->>RS: 抛出 Exception
+    else 响应正常
+        SHC-->>RS: 返回结果字符串
+    end
+```
+
+### 8.2 请求构造
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -261,7 +321,7 @@ CREATE INDEX idx_mes_retry ON MesPendingRecords(NextRetryTime);
 </soap:Envelope>
 ```
 
-### 8.2 HTTP 请求头
+### 8.3 HTTP 请求头
 
 **SOAP 1.1**：
 
@@ -280,7 +340,7 @@ Host: 127.0.0.1:8080
 Content-Type: application/soap+xml; charset=utf-8; action="http://tempuri.org/ReportProduction"
 ```
 
-### 8.3 响应解析
+### 8.4 响应解析
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -292,8 +352,6 @@ Content-Type: application/soap+xml; charset=utf-8; action="http://tempuri.org/Re
   </soap:Body>
 </soap:Envelope>
 ```
-
-解析出 `ReportProductionResult` 节点的文本作为返回结果。
 
 ## 9. 测试方法
 
@@ -314,13 +372,6 @@ def receive():
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=8888, threaded=True)
-```
-
-**运行**：
-
-```bash
-pip install flask
-python mes_rest_server.py
 ```
 
 ### 9.2 SOAP 测试服务端（Python 标准库）
